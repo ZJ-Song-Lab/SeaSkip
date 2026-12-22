@@ -116,6 +116,275 @@ def ap50(patches: list[dict], dets: dict[int, list[list[float]]],
     return ap, m, len(matched)
 
 
+def _gt_key(box: list[float]) -> tuple[float, ...]:
+    return tuple(round(float(v), 6) for v in box[:4])
+
+
+def _scene_gt(patches: list[dict]) -> list[dict]:
+    """Deduplicate overlapping-window GT associations into scene-level ships."""
+    by_scene: dict[int, dict] = {}
+    for p in patches:
+        scene_idx = int(p["scene_idx"])
+        scene = by_scene.setdefault(scene_idx, {
+            "scene_idx": scene_idx, "scene_id": p["scene_id"], "gt_by_key": {},
+            "max_x": 0.0, "max_y": 0.0,
+        })
+        if scene["scene_id"] != p["scene_id"]:
+            raise ValueError(f"scene_idx {scene_idx} has inconsistent scene_id")
+        scene["max_x"] = max(scene["max_x"], float(p["window"][2]))
+        scene["max_y"] = max(scene["max_y"], float(p["window"][3]))
+        for box in p["gt_boxes_abs"]:
+            scene["gt_by_key"][_gt_key(box)] = [float(v) for v in box[:4]]
+    scenes = []
+    for scene_idx in sorted(by_scene):
+        scene = by_scene.pop(scene_idx)
+        gt_by_key = scene.pop("gt_by_key")
+        scene["gt_boxes"] = [gt_by_key[k] for k in sorted(gt_by_key)]
+        scenes.append(scene)
+    return scenes
+
+
+def _scene_detections(patches: list[dict], rows: dict[int, dict],
+                      scenes: list[dict], nms_iou: float) -> list[list[dict]]:
+    """Map patch boxes to original-scene coordinates, then apply cross-window NMS."""
+    detections: list[list[dict]] = [[] for _ in scenes]
+    scene_pos = {s["scene_idx"]: i for i, s in enumerate(scenes)}
+    for idx, p in enumerate(patches):
+        pos = scene_pos[int(p["scene_idx"])]
+        scene = scenes[pos]
+        x0, y0 = float(p["window"][0]), float(p["window"][1])
+        for order, b in enumerate(rows[idx]["boxes"]):
+            mapped = [
+                max(0.0, min(scene["max_x"], float(b[0]) + x0)),
+                max(0.0, min(scene["max_y"], float(b[1]) + y0)),
+                max(0.0, min(scene["max_x"], float(b[2]) + x0)),
+                max(0.0, min(scene["max_y"], float(b[3]) + y0)),
+                float(b[4]),
+            ]
+            if mapped[2] > mapped[0] and mapped[3] > mapped[1]:
+                detections[pos].append({"box": mapped, "source_idx": idx,
+                                        "source_order": order})
+    for pos, dets in enumerate(detections):
+        ranked = sorted(dets, key=lambda d: (-d["box"][4], d["source_idx"],
+                                             d["source_order"]))
+        kept: list[dict] = []
+        for det in ranked:
+            if all(iou(det["box"], other["box"]) <= nms_iou for other in kept):
+                kept.append(det)
+        detections[pos] = kept
+    return detections
+
+
+def _scene_ap(scenes: list[dict], detections: list[list[dict]],
+              iou_thr: float) -> tuple[dict, set[tuple[int, int]]]:
+    """Single-class all-point AP50 and output-operating-point recall on unique GT."""
+    ranked = []
+    for pos, dets in enumerate(detections):
+        for det_idx, det in enumerate(dets):
+            ranked.append((det["box"][4], pos, det_idx))
+    ranked.sort(key=lambda t: (-t[0], t[1], t[2]))
+    n_gt = sum(len(s["gt_boxes"]) for s in scenes)
+    matched: set[tuple[int, int]] = set()
+    tp_flags: list[int] = []
+    for _score, pos, det_idx in ranked:
+        det = detections[pos][det_idx]["box"]
+        best_j, best_iou = -1, iou_thr
+        for gt_idx, gt in enumerate(scenes[pos]["gt_boxes"]):
+            if (pos, gt_idx) in matched:
+                continue
+            overlap = iou(det, gt)
+            if overlap >= best_iou:
+                best_iou, best_j = overlap, gt_idx
+        if best_j >= 0:
+            matched.add((pos, best_j))
+            tp_flags.append(1)
+        else:
+            tp_flags.append(0)
+    ctp = 0
+    precisions, recalls = [], []
+    for k, tp in enumerate(tp_flags):
+        ctp += tp
+        precisions.append(ctp / (k + 1))
+        recalls.append(ctp / n_gt if n_gt else 0.0)
+    for k in range(len(precisions) - 2, -1, -1):
+        precisions[k] = max(precisions[k], precisions[k + 1])
+    ap, prev_recall = 0.0, 0.0
+    for precision, recall in zip(precisions, recalls):
+        if recall > prev_recall:
+            ap += (recall - prev_recall) * precision
+            prev_recall = recall
+    result = {
+        "ap50": ap,
+        "recall_at_output": len(matched) / n_gt if n_gt else None,
+        "n_unique_gt": n_gt,
+        "n_dets_after_scene_nms": len(ranked),
+        "n_matched_unique_gt": len(matched),
+        "n_false_positive_dets": len(ranked) - len(matched),
+        "n_missed_unique_gt": n_gt - len(matched),
+    }
+    return result, matched
+
+
+def evaluate_scene_level(patches: list[dict], outputs: dict[str, dict[int, dict]],
+                         nms_iou: float, iou_thr: float,
+                         scene_stats: Path | None = None) -> dict:
+    scenes = _scene_gt(patches)
+    evaluations, matched_by_mode = {}, {}
+    detections_by_mode = {}
+    for mode, rows in outputs.items():
+        detections = _scene_detections(patches, rows, scenes, nms_iou)
+        detections_by_mode[mode] = detections
+        evaluations[mode], matched_by_mode[mode] = _scene_ap(
+            scenes, detections, iou_thr)
+    report = {
+        "protocol": "original-scene coordinates; per-scene cross-window NMS; unique scene-level GT; VOC all-point AP50",
+        "nms_iou": nms_iou,
+        "match_iou": iou_thr,
+        "n_scenes": len(scenes),
+        "n_unique_gt": sum(len(s["gt_boxes"]) for s in scenes),
+        "metrics": evaluations,
+    }
+    if scene_stats is not None:
+        with open(scene_stats, newline="", encoding="utf-8") as f:
+            score_rows = list(csv.DictReader(f))
+        near_score = {r["sid"]: float(r["near_score"]) for r in score_rows}
+        domain_by_scene = {
+            sid: ("nearshore" if score > 0.8 else
+                  "offshore" if score < 0.2 else "middle")
+            for sid, score in near_score.items()
+        }
+        small, non_small, nearshore, offshore = set(), set(), set(), set()
+        for pos, scene in enumerate(scenes):
+            domain = domain_by_scene.get(scene["scene_id"])
+            for gt_idx, box in enumerate(scene["gt_boxes"]):
+                key = (pos, gt_idx)
+                min_side = min(box[2] - box[0], box[3] - box[1])
+                (small if min_side < 32.0 else non_small).add(key)
+                if domain == "nearshore":
+                    nearshore.add(key)
+                elif domain == "offshore":
+                    offshore.add(key)
+        strata = {
+            "small": small,
+            "non_small": non_small,
+            "nearshore": nearshore,
+            "offshore": offshore,
+        }
+        stratified = {
+            "small_definition": "minimum GT side < 32 px in original-scene coordinates",
+            "domain_definition": "cached scene near_score > 0.8 / < 0.2, as in the offshore-vs-nearshore experiment",
+            "scene_stats": str(scene_stats),
+            "n_scenes": {
+                name: sum(domain_by_scene.get(s["scene_id"]) == name for s in scenes)
+                for name in ("nearshore", "offshore")
+            },
+            "modes": {},
+        }
+        for mode, matched in matched_by_mode.items():
+            stratified["modes"][mode] = {}
+            for name, keys in strata.items():
+                n_matched = len(keys & matched)
+                stratified["modes"][mode][name] = {
+                    "n_unique_gt": len(keys),
+                    "n_matched_unique_gt": n_matched,
+                    "recall_at_output": n_matched / len(keys) if keys else None,
+                    "n_missed_unique_gt": len(keys) - n_matched,
+                }
+        if "full" in outputs and "skip" in outputs:
+            full_matched = matched_by_mode["full"]
+            skip_matched = matched_by_mode["skip"]
+            false_skip = [i for i, p in enumerate(patches)
+                          if outputs["skip"][i]["ran_det"] == 0 and p["n_boxes"] > 0]
+            stratified["skip_vs_full"] = {}
+            for name, keys in strata.items():
+                if name in ("nearshore", "offshore"):
+                    in_stratum = [i for i, p in enumerate(patches)
+                                  if domain_by_scene.get(p["scene_id"]) == name]
+                    selected = [i for i in false_skip
+                                if domain_by_scene.get(patches[i]["scene_id"]) == name]
+                    associations = sum(patches[i]["n_boxes"] for i in selected)
+                else:
+                    want_small = name == "small"
+                    in_stratum = [
+                        i for i, p in enumerate(patches)
+                        if any((min(b[2] - b[0], b[3] - b[1]) < 32.0) == want_small
+                               for b in p["gt_boxes_abs"])
+                    ]
+                    selected = [
+                        i for i in false_skip
+                        if any((min(b[2] - b[0], b[3] - b[1]) < 32.0) == want_small
+                               for b in patches[i]["gt_boxes_abs"])
+                    ]
+                    associations = sum(
+                        1 for i in selected for b in patches[i]["gt_boxes_abs"]
+                        if (min(b[2] - b[0], b[3] - b[1]) < 32.0) == want_small)
+                lost = (full_matched - skip_matched) & keys
+                gained = (skip_matched - full_matched) & keys
+                stratified["skip_vs_full"][name] = {
+                    "n_patches": len(in_stratum),
+                    "n_false_skip_patches": len(selected),
+                    "false_skip_rate": len(selected) / len(in_stratum) if in_stratum else None,
+                    "n_false_skip_gt_associations": associations,
+                    "n_unique_gt_lost_vs_full": len(lost),
+                    "unique_gt_lost_rate": len(lost) / len(keys) if keys else None,
+                    "n_unique_gt_gained_vs_full": len(gained),
+                    "recall_delta": (
+                        stratified["modes"]["skip"][name]["recall_at_output"]
+                        - stratified["modes"]["full"][name]["recall_at_output"])
+                        if (stratified["modes"]["skip"][name]["recall_at_output"] is not None
+                            and stratified["modes"]["full"][name]["recall_at_output"] is not None)
+                        else None,
+                }
+        report["stratified_safety"] = stratified
+    if "full" in outputs and "detonly" in outputs:
+        full = evaluations["full"]
+        direct = evaluations["detonly"]
+        report["full_minus_detonly"] = {
+            "ap50": full["ap50"] - direct["ap50"],
+            "recall_at_output": (full["recall_at_output"] - direct["recall_at_output"])
+                if full["recall_at_output"] is not None else None,
+        }
+    if "full" in outputs and "skip" in outputs:
+        full_matched = matched_by_mode["full"]
+        skip_matched = matched_by_mode["skip"]
+        lost = full_matched - skip_matched
+        gained = skip_matched - full_matched
+        false_skip_patches = [i for i, p in enumerate(patches)
+                              if outputs["skip"][i]["ran_det"] == 0 and p["n_boxes"] > 0]
+        gt_to_scene_key = {}
+        for pos, scene in enumerate(scenes):
+            for gt_idx, box in enumerate(scene["gt_boxes"]):
+                gt_to_scene_key[(scene["scene_idx"], _gt_key(box))] = (pos, gt_idx)
+        false_skip_gt = set()
+        for idx in false_skip_patches:
+            p = patches[idx]
+            for box in p["gt_boxes_abs"]:
+                false_skip_gt.add(gt_to_scene_key[(int(p["scene_idx"]), _gt_key(box))])
+        def gt_records(keys):
+            return [{"scene_id": scenes[pos]["scene_id"],
+                     "scene_idx": scenes[pos]["scene_idx"],
+                     "box": scenes[pos]["gt_boxes"][gt_idx]}
+                    for pos, gt_idx in sorted(keys)]
+        report["skip_safety"] = {
+            "n_skipped_patches": sum(r["ran_det"] == 0 for r in outputs["skip"].values()),
+            "n_false_skip_patches": len(false_skip_patches),
+            "n_false_skip_gt_associations": sum(patches[i]["n_boxes"] for i in false_skip_patches),
+            "n_unique_gt_in_false_skip_patches": len(false_skip_gt),
+            "n_full_matched_gt_in_false_skip_patches": len(false_skip_gt & full_matched),
+            "n_false_skip_gt_recovered_by_other_windows": len(false_skip_gt & full_matched & skip_matched),
+            "n_unique_gt_lost_vs_full": len(lost),
+            "n_unique_gt_gained_vs_full": len(gained),
+            "unique_gt_lost_vs_full": gt_records(lost),
+            "unique_gt_in_false_skip_patches": gt_records(false_skip_gt),
+        }
+        report["skip_minus_full"] = {
+            "ap50": evaluations["skip"]["ap50"] - evaluations["full"]["ap50"],
+            "recall_at_output": (evaluations["skip"]["recall_at_output"]
+                                 - evaluations["full"]["recall_at_output"]),
+        }
+    return report
+
+
 def main() -> None:
     utf8_console()
     ap_ = argparse.ArgumentParser(description="SeaSkip skip-mAP/阈值ROC/稀疏度模拟")
@@ -123,6 +392,14 @@ def main() -> None:
     ap_.add_argument("--split", default="test")
     ap_.add_argument("--full", required=True, type=Path)
     ap_.add_argument("--skip", type=Path)
+    ap_.add_argument("--detonly", type=Path,
+                     help="detector-only CSV for the direct deployment baseline")
+    ap_.add_argument("--scene-level", action="store_true",
+                     help="use original-scene coordinates, cross-window NMS and unique GT")
+    ap_.add_argument("--manifest", type=Path, help="explicit patch-stream manifest")
+    ap_.add_argument("--nms-iou", type=float, default=0.45)
+    ap_.add_argument("--scene-stats", type=Path,
+                     help="scene_stats.csv for the established HRSID near/offshore split")
     ap_.add_argument("--iou", type=float, default=0.5)
     ap_.add_argument("--ratios", nargs="+", type=float,
                      default=[0.3, 0.5, 0.7, 0.8, 0.9, 0.95])
@@ -130,9 +407,8 @@ def main() -> None:
     ap_.add_argument("--out", default=str(Path("runs") / "board_eval"))
     args = ap_.parse_args()
 
-    stream = json.loads(
-        (BOARD_ROOT / f"patch_stream_{args.dataset}_{args.split}.json")
-        .read_text(encoding="utf-8"))
+    stream_path = args.manifest or BOARD_ROOT / f"patch_stream_{args.dataset}_{args.split}.json"
+    stream = json.loads(stream_path.read_text(encoding="utf-8"))
     patches = stream["patches"]
     n = len(patches)
     # GT 框平移到窗口坐标并裁剪到窗口边界(与板端检出同系; 跨窗目标取窗口内可见部分)
@@ -149,6 +425,37 @@ def main() -> None:
     with open(args.full, newline="", encoding="utf-8") as f:
         v3 = "decode_ms" in next(csv.reader(f))  # v3 评估器分段计时列
     skip = load_csv_boxes(args.skip) if args.skip and Path(args.skip).exists() else None
+    if args.scene_level:
+        outputs = {"full": full}
+        if skip is not None:
+            assert set(skip) == set(range(n)), "skip CSV idx 与清单不一致"
+            outputs["skip"] = skip
+        if args.detonly:
+            detonly = load_csv_boxes(args.detonly)
+            assert set(detonly) == set(range(n)), "detonly CSV idx 与清单不一致"
+            outputs["detonly"] = detonly
+        report = evaluate_scene_level(
+            patches, outputs, args.nms_iou, args.iou, args.scene_stats)
+        report.update({
+            "dataset": f"{args.dataset}/{args.split}",
+            "patch_size": stream["meta"]["patch"],
+            "manifest": str(stream_path),
+            "sources": {mode: str(getattr(args, mode)) for mode in outputs},
+        })
+        out_dir = Path(args.out)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_json = out_dir / f"scene_ap_{args.dataset}_{args.split}_{stream['meta']['patch']}.json"
+        out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2),
+                            encoding="utf-8")
+        print(json.dumps({k: v for k, v in report.items()
+                          if k not in ("skip_safety", "sources", "manifest")},
+                         ensure_ascii=False, indent=2))
+        if "skip_safety" in report:
+            print(json.dumps({k: v for k, v in report["skip_safety"].items()
+                              if not k.startswith("unique_gt_")},
+                             ensure_ascii=False, indent=2))
+        print(f"[scene report] {out_json}")
+        return
     gt_empty = [p["n_boxes"] == 0 for p in patches]
     n_empty = sum(gt_empty)
 

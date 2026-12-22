@@ -1,0 +1,35 @@
+{
+  "protocol_version": "frozen_scene_threshold_v1",
+  "locked_on": "2026-12-06",
+  "locked_before_val_evaluation": true,
+  "calibration_split": "HRSID val only; HRSID test remains untouched until both thresholds are frozen",
+  "split_caveat": "HRSID val was used for checkpoint selection and is independent of test evaluation, not of model selection",
+  "decision_rule": "skip iff float32(p_empty) > float32(tau); argmax is not required",
+  "probability_serialization": "9 digits after the decimal point in new board CSV files",
+  "candidate_grid": {
+    "two_decimal_range": [0.5, 0.99, 0.01],
+    "extra": [0.995, 0.999, 0.9995, 0.9999, 1.0]
+  },
+  "scene_protocol": {
+    "coordinates": "original scene",
+    "cross_window_nms_iou": 0.45,
+    "match_iou": 0.5,
+    "ap": "single-class VOC all-point AP50 on deduplicated scene GT"
+  },
+  "eligibility": {
+    "n_unique_gt_lost_vs_full": 0,
+    "maximum_ap50_drop_vs_full": 0.005
+  },
+  "selection_order": [
+    "maximize skipped_patch_fraction",
+    "minimize ap50_drop_vs_full",
+    "maximize recall_at_output",
+    "maximize tau"
+  ],
+  "fallback": "tau=1.0 is included; if no positive-skip point is eligible, the frozen point legitimately skips nothing",
+  "argmax_role": "descriptive reference only; never a threshold candidate",
+  "test_timing": "one warmup per size followed by five paired, rotating detonly/skip rounds and one full accuracy-reference round per size",
+  "independent_timing_unit": "whole-stream run (n=5 paired rounds), not scenes or patches",
+  "external_validation": "apply the HRSID-val-frozen thresholds unchanged to labeled RSDD-SAR test; no RSDD-based retuning",
+  "prohibited_inference": "unlabeled wide-area images cannot contribute GT-empty rates, AP, recall, or GT-loss measurements"
+}
